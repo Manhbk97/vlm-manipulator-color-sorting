@@ -1,0 +1,189 @@
+# Draft: Partition-Aware Manipulation (Upgrade_version)
+
+> Mục tiêu: giữ nguyên kịch bản cũ (gắp vật, di chuyển vật, sắp xếp, stack,
+> relational commands), nhưng robot phải **nhận biết partition** (bức tường ngăn
+> bàn) và **tránh va vào nó** trong mọi thao tác di chuyển end-effector hoặc vật.
+>
+> File này là bản phác thảo (design draft) — chưa phải code cuối. Nó vạch ra
+> data, các hàm cần thêm/sửa, và data flow.
+
+---
+
+## 1. Bối cảnh hiện tại (cái đã có)
+
+- `create_partition()` đã spawn một bức tường tĩnh (static box, có collision)
+  chia bàn làm 2 nửa. Cấu hình ở `self.partition`, id ở `self.partition_id`.
+- `partition_side(position)` trả về `'near'/'far'` (hoặc `'left'/'right'`) cho
+  một vị trí XY.
+- Chuyển động robot:
+  - `move_to_position(target)` — đi thẳng tới đích bằng IK (KHÔNG né gì cả).
+  - `safe_move_to_position(target, min_height)` — nâng end-effector lên độ cao
+    an toàn `min_height` trước khi đi ngang, rồi hạ xuống. Hiện chỉ tránh **mặt
+    bàn**, CHƯA biết về partition.
+- Các thao tác cấp cao gọi 2 hàm trên: `pick_object`, `place_object`,
+  `place_object_in_sorting_zone`, `place_object_on_top`, `stack_objects`,
+  và trong `color_sorting_vlm.py`: `place_object_in_specific_zone`,
+  `safe_place_object`, `throw_object_away`.
+
+**Nhận xét then chốt:** partition là một bức tường thấp. Cách tránh đơn giản và
+chắc chắn nhất KHÔNG phải né vòng quanh, mà là **bay cao hơn đỉnh tường** khi
+quỹ đạo đi ngang băng qua tường. Điều này khớp hoàn toàn với triết lý sẵn có
+của `safe_move_to_position` (nâng cao → đi ngang → hạ xuống). Ta chỉ cần làm cho
+"độ cao an toàn" **biết tới đỉnh partition** khi và chỉ khi đường đi cắt qua tường.
+
+---
+
+## 2. Data structures cần thêm
+
+### 2.1 Mở rộng `self.partition` (đã có) — thêm vài trường tiện tra cứu
+```python
+self.partition = {
+    'center': [0.5, 0.0, 0.65],
+    'length': 0.6, 'thickness': 0.02, 'height': 0.08,
+    'color': [0.5,0.5,0.5,1], 'axis': 'y',
+    # --- thêm cho việc né tránh ---
+    'clearance': 0.05,   # khoảng hở an toàn phía trên đỉnh tường (m)
+    'margin':    0.03,   # nới rộng tường theo phương ngang khi kiểm tra cắt (m)
+}
+```
+
+### 2.2 Giá trị dẫn xuất (tính 1 lần, cache lại)
+| Tên | Ý nghĩa |
+|---|---|
+| `top_z` | đỉnh tường = `center.z + height` (lấy từ AABB cho chắc) |
+| `safe_z` | độ cao bay qua tường = `top_z + clearance` |
+| `wall_x_range` / `wall_y_range` | dải toạ độ tường chiếm (đã cộng `margin`) theo trục mỏng |
+| `axis` | `'y'` → tường chắn trục X; `'x'` → chắn trục Y |
+
+> Lấy `top_z` và range từ `p.getAABB(self.partition_id)` để luôn đúng với hình
+> học thực, không phụ thuộc tính tay.
+
+---
+
+## 3. Hàm cần THÊM
+
+### 3.1 `_partition_bounds()` → dict
+Đọc `p.getAABB(self.partition_id)`, trả về `{xmin,xmax,ymin,ymax,top_z}` (đã
+cộng `margin`). Cache để khỏi gọi lại mỗi bước.
+
+### 3.2 `segment_crosses_partition(p_start, p_end)` → bool
+Cho 2 điểm XY (đầu/cuối của một lần di chuyển ngang), kiểm tra đoạn thẳng nối
+chúng có **cắt qua mặt phẳng tường** không.
+- axis `'y'` (tường tại `x = cx`): cắt nếu `p_start.x` và `p_end.x` nằm hai phía
+  của `cx`, VÀ điểm giao có `y` rơi vào `[ymin, ymax]` của tường.
+- axis `'x'`: đối xứng, đổi vai trò x↔y.
+- Trả `False` nếu cùng một phía → khỏi cần né.
+
+### 3.3 `path_clearance_z(p_start, p_end)` → float
+Trả về độ cao tối thiểu mà end-effector phải đạt khi đi từ start→end:
+- nếu `segment_crosses_partition` = True → `max(min_height, safe_z)`
+- nếu không → `min_height` như cũ.
+Đây là "bộ não" né tường, dùng chung cho mọi mover.
+
+### 3.4 (tuỳ chọn) `is_object_blocked_by_partition(obj_name, goal_xy)` → bool
+Dùng `partition_side()` so sánh vị trí vật hiện tại và đích: nếu khác phía →
+thao tác sẽ phải băng qua tường (chỉ để log/cảnh báo, việc né do mover lo).
+
+---
+
+## 4. Hàm cần SỬA (thay đổi tối thiểu, giữ API cũ)
+
+### 4.1 `safe_move_to_position(target, orientation, min_height)`  ← thay đổi chính
+Hiện tại: chọn waypoint cao = `max(min_height, target.z)`.
+**Sửa thành:** xét luôn partition.
+```
+current = ee_position()
+needed_z = path_clearance_z(current_xy, target_xy)      # 3.3
+lift_z   = max(needed_z, min_height, target.z)
+if current.z < lift_z or băng qua tường:
+    1) nâng thẳng lên lift_z tại current_xy
+    2) đi ngang ở độ cao lift_z tới target_xy
+    3) hạ xuống target.z
+else:
+    move_to_position(target)   # như cũ
+```
+Khác biệt so với hiện tại: thêm **bước (1) nâng tại chỗ trước khi đi ngang** và
+**độ cao đi ngang biết tới đỉnh tường**. Đây là chỗ duy nhất "tránh tường" thực
+sự xảy ra — vì gần như mọi thao tác cấp cao đã đi qua hàm này.
+
+### 4.2 `move_to_position(target)`  ← bọc thêm 1 lớp cảnh báo (không đổi hành vi)
+`move_to_position` là đường đi THẲNG, có thể đâm tường nếu gọi trực tiếp cho một
+chặng ngang băng qua tường. Phương án:
+- **An toàn nhất:** trong các thao tác cấp cao, thay các lần `move_to_position`
+  cho chặng *ngang dài* bằng `safe_move_to_position`.
+- Hoặc thêm guard: nếu `segment_crosses_partition(current, target)` và cả hai gần
+  mặt bàn → tự động chuyển hướng qua `safe_move_to_position` (in cảnh báo).
+
+### 4.3 Các thao tác cấp cao — chỉ cần đảm bảo chúng dùng mover an toàn
+| Hàm | Việc cần làm |
+|---|---|
+| `pick_object` | chặng tiến tới vật: nếu vật ở phía bên kia tường so với home/ee hiện tại → dùng `safe_move_to_position` cho lúc tiếp cận; lúc hạ tay thẳng đứng xuống vật thì giữ nguyên. |
+| `place_object_in_sorting_zone` / `place_object_in_specific_zone` | zone có thể ở phía bên kia tường → các chặng `safe_move_to_position` đã có sẵn, chỉ cần `min_height` đủ để `path_clearance_z` kéo lên trên `safe_z`. |
+| `place_object_on_top` / `stack_objects` | tower dựng tại `stack_base_position` (near side). Nếu vật nguồn ở far side, chặng mang vật về phải băng tường → đảm bảo approach dùng mover an toàn. |
+| `throw_object_away` | đích ở `[-0.3, 0.5, 0.8]` (đã cao) — kiểm tra nó không quệt tường khi vung. |
+
+> Nguyên tắc: **không** viết lại từng thao tác. Chỉ tập trung làm
+> `safe_move_to_position` "partition-aware", rồi rà soát để các chặng ngang dài
+> đều đi qua nó.
+
+---
+
+## 5. Data flow (sau khi sửa)
+
+```
+Thao tác cấp cao (pick / place / stack)
+        │  cần di chuyển ee từ A → B
+        ▼
+safe_move_to_position(B, min_height)
+        │
+        ├─ path_clearance_z(A_xy, B_xy)
+        │       └─ segment_crosses_partition(A_xy, B_xy) ──> _partition_bounds()
+        │                   │ True  -> trả safe_z (đỉnh tường + clearance)
+        │                   │ False -> trả min_height
+        ▼
+   lift_z = max(needed, min_height, B.z)
+        │
+   (1) nâng tại A lên lift_z   (move_to_position thẳng đứng — an toàn)
+   (2) đi ngang ở lift_z tới B_xy   (cao hơn tường -> không đụng)
+   (3) hạ xuống B.z
+        ▼
+   PyBullet physics
+```
+
+---
+
+## 6. Kiểm thử (headless, DIRECT)
+
+1. **Hình học `segment_crosses_partition`:** hai điểm cùng phía → False; hai phía
+   nhưng lệch ngoài dải y của tường → False; hai phía và trong dải → True.
+2. **`path_clearance_z`:** chặng băng tường trả `>= top_z + clearance`; chặng
+   không băng trả `min_height`.
+3. **Không va chạm:** đặt vật ở far side, gọi `pick_object` rồi mang về near
+   side; trong lúc di chuyển, theo dõi `p.getContactPoints(robot_id, partition_id)`
+   phải **rỗng** (không tiếp xúc tường). Đây là tiêu chí PASS chính.
+4. **Hồi quy:** chạy lại 1 lệnh relational cũ ("stack all blue cubes, then put
+   the red sphere on top") để chắc chắn hành vi cũ không vỡ.
+
+---
+
+## 7. Phạm vi & giới hạn (ghi rõ để khỏi over-engineer)
+
+- **Chỉ né bằng cách bay cao** hơn tường — hợp lệ vì tường thấp (8 cm) và không
+  gian phía trên trống. KHÔNG làm path-planning vòng tránh (A*/RRT) ở bản này.
+- Giả định tường thẳng theo 1 trục (axis 'x' hoặc 'y'), đúng với
+  `create_partition` hiện tại. Nhiều tường / tường chữ L: mở rộng
+  `_partition_bounds` thành danh sách, để sau.
+- Khâu hạ tay thẳng đứng để gắp/thả không bị ảnh hưởng (không băng ngang tường).
+
+---
+
+## 8. Checklist triển khai
+
+- [ ] Thêm `clearance`, `margin` vào `self.partition`.
+- [ ] `_partition_bounds()` (đọc AABB + cache).
+- [ ] `segment_crosses_partition(a_xy, b_xy)`.
+- [ ] `path_clearance_z(a_xy, b_xy)`.
+- [ ] Sửa `safe_move_to_position` để dùng `path_clearance_z` + nâng-trước-khi-đi-ngang.
+- [ ] Rà soát `pick_object` / các `place_*` / `stack_objects` dùng mover an toàn cho chặng ngang.
+- [ ] Test headless: cross-check hình học + `getContactPoints(robot, partition)` rỗng.
+- [ ] Test hồi quy lệnh relational cũ.
